@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use vector_lib::internal_event::{emit, register};
 
 use futures::StreamExt;
@@ -24,6 +24,10 @@ use crate::{
 mod delta;
 
 use delta::DeltaState;
+
+// Application extensions are scoped to a source lifetime, including configuration reloads.
+type MetricsCollection = Box<dyn Fn() -> Vec<vector_lib::event::Metric> + Send>;
+type MetricsCollectionFactory = Arc<dyn Fn(&str) -> Option<MetricsCollection> + Send + Sync>;
 
 /// Configuration for the `internal_metrics` source.
 #[serde_as]
@@ -140,6 +144,10 @@ impl SourceConfig for InternalMetricsConfig {
             .as_deref()
             .and_then(|tag| (!tag.is_empty()).then(|| tag.to_owned()));
 
+        let collection = cx
+            .extra_context
+            .get::<MetricsCollectionFactory>()
+            .and_then(|factory| factory(cx.key.id()));
         let controller = Controller::get()?;
 
         // Scrape now so that a source built after Vector has already been running does not report
@@ -157,6 +165,7 @@ impl SourceConfig for InternalMetricsConfig {
                 host_key,
                 pid_key,
                 controller,
+                collection,
                 deltas,
                 interval,
                 out: cx.out,
@@ -180,6 +189,7 @@ struct InternalMetrics<'a> {
     host_key: OptionalValuePath,
     pid_key: Option<String>,
     controller: &'a Controller,
+    collection: Option<MetricsCollection>,
     deltas: Option<DeltaState>,
     interval: time::Duration,
     out: SourceSender,
@@ -199,6 +209,9 @@ impl InternalMetrics<'_> {
             let mut metrics = self.controller.capture_metrics();
             if let Some(deltas) = &mut self.deltas {
                 deltas.convert(&mut metrics);
+            }
+            if let Some(collect) = &self.collection {
+                metrics.extend(collect());
             }
 
             let count = metrics.len();
